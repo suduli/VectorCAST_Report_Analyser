@@ -72,6 +72,8 @@ class VectorCASTReportAnalyser:
         }
         self.extracted_data: Dict[str, List[str]] = {}
         self.directory_tree: List[str] = []
+        # Every path the last scan could not read; empty means the scan is complete.
+        self.scan_errors: List[str] = []
     
     def generate_directory_tree(self, output_file: Optional[str] = None) -> List[str]:
         """
@@ -172,8 +174,14 @@ class VectorCASTReportAnalyser:
             'execution_reports': []
         }
         
+        self.scan_errors = []
+
+        def record_walk_error(error: OSError) -> None:
+            self.scan_errors.append(f"{getattr(error, 'filename', '?')}: {error}")
+            logger.error(f"Cannot read directory: {error}")
+
         try:
-            for root, dirs, files in os.walk(self.root_directory):
+            for root, dirs, files in os.walk(self.root_directory, onerror=record_walk_error):
                 root_path = Path(root)
                 
                 for file in files:
@@ -193,7 +201,11 @@ class VectorCASTReportAnalyser:
                             break
         
         except Exception as e:
+            self.scan_errors.append(f"{self.root_directory}: {e}")
             logger.error(f"Error scanning directory: {e}")
+
+        if self.scan_errors:
+            logger.error(f"Scan is INCOMPLETE: {len(self.scan_errors)} path(s) could not be read")
         
         # Log summary
         total_reports = sum(len(reports) for reports in report_data.values())
@@ -227,6 +239,7 @@ class VectorCASTReportAnalyser:
                 'directory': str(file_path.parent.relative_to(self.root_directory))
             }
         except Exception as e:
+            self.scan_errors.append(f"{file_path}: {e}")
             logger.warning(f"Could not extract metadata for {file_path}: {e}")
             return {
                 'filename': file_path.name,
@@ -273,6 +286,12 @@ class VectorCASTReportAnalyser:
             # Generate directory tree and scan for reports
             self.generate_directory_tree()
             report_data = self.scan_directory_for_reports()
+            if self.scan_errors:
+                # Never hand over a partial scan as if it were the full picture.
+                raise RuntimeError(
+                    "Scan incomplete, no Excel report written. Unreadable paths:\n  "
+                    + "\n  ".join(self.scan_errors)
+                )
             
             # Create workbook
             with pd.ExcelWriter(output_filename, engine='openpyxl') as writer:
